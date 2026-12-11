@@ -52,7 +52,7 @@ export type ActiveTool = {
 };
 
 // This is a legacy type that allows a single string to be passed as args but is otherwise identical to ActiveTool:
-export type LegacyCompatibleActiveTool = Exclude<ActiveTool, 'args'> & {args: string | string[]};
+export type LegacyCompatibleActiveTool = Omit<ActiveTool, 'args'> & {args: string | string[]};
 
 export type UnparsedExecutionParams = {
     args?: string | string[];
@@ -123,6 +123,7 @@ export type CompilationRequestOptions = {
         produceIr?: LLVMIrBackendOptions | null;
         produceClangir?: ClangirBackendOptions | null;
         produceOptPipeline?: OptPipelineBackendOptions | null;
+        produceRustMirOptPipeline?: boolean;
         produceDevice?: boolean;
         produceRustMir?: boolean;
         produceRustMacroExp?: boolean;
@@ -130,15 +131,21 @@ export type CompilationRequestOptions = {
         produceHaskellCore?: boolean;
         produceHaskellStg?: boolean;
         produceHaskellCmm?: boolean;
+        produceMachIr?: boolean;
         produceLeanC?: LeanCOptions | null;
         produceClojureMacroExp?: boolean;
         produceYul?: YulBackendOptions | null;
         cmakeArgs?: string;
         customOutputFilename?: string;
         overrides?: ConfiguredOverrides;
-        // Whether output is shown on a dark background, so colours made for one suit it better. Ignored by compilers
-        // without `supportsDarkBackgroundColours`.
+        // Whether output is shown on a dark background, so colours made for one suit it better. Only sent to compilers
+        // with `supportsDarkBackgroundColours`, and ignored by any other.
         darkBackgroundColours?: boolean;
+        // JSON requests may set these directly; the text and query-string forms spell them as flags instead.
+        filterAnsi?: boolean;
+        skipPopArgs?: boolean;
+        // The current name for cmakeArgs, which works for any build system.
+        buildSystemArgs?: string;
     };
     executeParameters: UnparsedExecutionParams;
     filters: ParseFiltersAndOutputOptions;
@@ -225,16 +232,18 @@ export type CompilationResult = {
     clangirOutput?: ResultLine[];
 
     optPipelineOutput?: OptPipelineOutput;
+    rustMirOptPipelineOutput?: OptPipelineOutput;
 
     cfg?: CFGResult;
 
     rustMirOutput?: ResultLine[];
-    rustMacroExpOutput?: ResultLine[];
-    rustHirOutput?: ResultLine[];
+    rustMacroExpOutput?: WithOptions<ResultLine[]>;
+    rustHirOutput?: WithOptions<ResultLine[]>;
 
     haskellCoreOutput?: ResultLine[];
     haskellStgOutput?: ResultLine[];
     haskellCmmOutput?: ResultLine[];
+    machIrOutput?: ParsedAsmResultLine[];
     leanCOutput?: ResultLine[];
     jvmBytecodeOutput?: ParsedAsmResultLine[];
 
@@ -250,6 +259,7 @@ export type CompilationResult = {
 
     retreivedFromCache?: boolean;
     retreivedFromCacheTime?: number;
+    buildEnvSetupTime?: number;
     packageDownloadAndUnzipTime?: number;
     packageStoreTime?: number;
     execTime?: number;
@@ -257,8 +267,6 @@ export type CompilationResult = {
     objdumpTime?: number;
     parsingTime?: number;
     queueTime?: number;
-
-    source?: string; // todo: this is a crazy hack, we should get rid of it
 
     instructionSet?: InstructionSet;
 
@@ -271,9 +279,13 @@ export type CompilationResult = {
 
 export type ExecutionOptions = {
     timeoutMs?: number;
+    // What is running under `timeoutMs`, so that the message on timing out can say so.
+    timeoutSubject?: 'compilation' | 'execution';
     maxErrorOutput?: number;
     env?: Record<string, string>;
     wrapper?: any;
+    // Arguments for the wrapper, before the command it wraps.
+    wrapperArgs?: string[];
     maxOutput?: number;
     ldPath?: string[];
     appHome?: string;
@@ -313,10 +325,25 @@ export type BuildStep = BasicExecutionResult & {
     step: string;
 };
 
-export type CompilationInfo = CacheKey &
+// The compiler settings a tool may read. Add a field here when a tool needs it.
+export type ToolCompilerInfo = Pick<
+    CompilerInfo,
+    | 'id'
+    | 'exe'
+    | 'options'
+    | 'lang'
+    | 'instructionSet'
+    | 'includePath'
+    | 'libPath'
+    | 'envVars'
+    | 'group'
+    | 'compilerType'
+>;
+
+export type CompilationInfo = Omit<CacheKey, 'compiler'> &
     CompilationResult & {
         mtime: Date | null;
-        compiler: CompilerInfo & Record<string, unknown>;
+        compiler: ToolCompilerInfo;
         args: string[];
         options: string[];
         outputFilename: string;
@@ -335,8 +362,10 @@ export type CompilationCacheKey = {
     options: ExecutionOptions;
 };
 
+export type CacheKeyCompiler = {id: string};
+
 export type SingleFileCacheKey = {
-    compiler: any;
+    compiler: CacheKeyCompiler;
     source: string;
     options: string[];
     backendOptions: any;
@@ -347,7 +376,7 @@ export type SingleFileCacheKey = {
 };
 
 export type CmakeCacheKey = Omit<SingleFileCacheKey, 'tools'> & {
-    compiler: CompilerInfo;
+    compiler: CacheKeyCompiler;
     files: FiledataPair[];
     api: string;
 };
@@ -370,3 +399,15 @@ export const WEBSOCKET_SIZE_THRESHOLD = 31 * 1024;
 // Set to 1 day to provide sufficient time for retrieval while ensuring
 // temporary data doesn't persist indefinitely
 export const TEMP_STORAGE_TTL_DAYS = 1;
+
+/**
+ * How far a long request has got, reported while it is still under way so that the user can see what it is waiting
+ * for: queued for a compiler, compiling, then for a run on another machine, waiting for a host and running.
+ */
+export type RequestStatus = {
+    state: 'queued' | 'compiling' | 'waiting-for-host' | 'running';
+    /** How many others were already waiting when this one joined its queue, where that is known. */
+    queueDepth?: number;
+};
+
+export type WithOptions<T> = {output: T} & Pick<CompilationResult, 'code' | 'compilationOptions'>;

@@ -27,7 +27,7 @@ import {Buffer} from 'buffer';
 import $ from 'jquery';
 import * as monaco from 'monaco-editor';
 import {editor} from 'monaco-editor';
-import {ShiftCommand} from 'monaco-editor/esm/vs/editor/common/commands/shiftCommand';
+import {ShiftCommand} from 'monaco-editor/editor/common/commands/shiftCommand';
 import * as monacoVim from 'monaco-vim';
 import TomSelect from 'tom-select';
 import _ from 'underscore';
@@ -55,8 +55,6 @@ import * as loadSaveLib from '../widgets/load-save.js';
 import '../formatter-registry';
 import '../modes/_all';
 
-import {Container} from 'golden-layout';
-
 import {assert, unwrap} from '../../shared/assert.js';
 import {getBuildSystemByManifestFilename, isManifestLanguageId} from '../../shared/build-systems.js';
 import {isString} from '../../shared/common-utils.js';
@@ -64,11 +62,11 @@ import {CompilationResult} from '../../types/compilation/compilation.interfaces.
 import {CompilerOverrideType} from '../../types/compilation/compiler-overrides.interfaces.js';
 import {CompilerInfo} from '../../types/compiler.interfaces.js';
 import {Language, LanguageKey} from '../../types/languages.interfaces.js';
-import {MessageWithLocation, ResultLine} from '../../types/resultline/resultline.interfaces.js';
-import {Hub} from '../hub.js';
+import {DiagnosticSeverity, MessageWithLocation, ResultLine} from '../../types/resultline/resultline.interfaces.js';
 import {Decoration, Motd} from '../motd.interfaces.js';
 import {Compiler} from './compiler.js';
 import {EditorState} from './editor.interfaces.js';
+import {Executor} from './executor.js';
 import {MonacoPaneState, PaneState} from './pane.interfaces.js';
 import {MonacoPane} from './pane.js';
 
@@ -84,6 +82,19 @@ const loadSave = new loadSaveLib.LoadSave();
 type ResultLineWithSourcePane = ResultLine & {
     sourcePane: string;
 };
+
+// Monaco can't render a marker whose severity is off its own scale, and a result may come from a cache or a remote
+// instance rather than this server's code, so anything unrecognised is shown as the error it most likely is.
+function markerSeverity(severity: DiagnosticSeverity): monaco.MarkerSeverity {
+    switch (severity) {
+        case DiagnosticSeverity.Note:
+            return monaco.MarkerSeverity.Hint;
+        case DiagnosticSeverity.Warning:
+            return monaco.MarkerSeverity.Warning;
+        default:
+            return monaco.MarkerSeverity.Error;
+    }
+}
 
 // monaco-vim builds ShiftCommand without the language configuration service that monaco 0.55 needs, so `>>` throws on
 // a line whose indentation isn't a multiple of the indent size (https://github.com/brijeshb42/monaco-vim/issues/175).
@@ -111,6 +122,13 @@ export function patchVimIndentLine(vimMode: any): void {
             ),
         );
     };
+}
+
+// monaco-vim only creates the Replace mode undo stack once a character has been replaced (or Replace mode left), so
+// Backspace straight after the first `R` since enabling Vim throws
+// (https://github.com/brijeshb42/monaco-vim/issues/178).
+export function patchVimReplaceStack(vimMode: any): void {
+    vimMode.replaceStack = [];
 }
 
 export class Editor extends MonacoPane<monaco.editor.IStandaloneCodeEditor, EditorState> {
@@ -145,9 +163,9 @@ export class Editor extends MonacoPane<monaco.editor.IStandaloneCodeEditor, Edit
     private vimFlag: JQuery<HTMLElement>;
     private loadSaveButton: JQuery<HTMLElement>;
     private addExecutorButton: JQuery<HTMLElement>;
+    private addBenchmarkButton: JQuery<HTMLElement>;
     private conformanceViewerButton: JQuery<HTMLElement>;
     private cppInsightsButton: JQuery<HTMLElement>;
-    private quickBenchButton: JQuery<HTMLElement>;
     private abiExplorerButton: JQuery<HTMLElement>;
     private abiExplorerCompilers = new Map<string, CompilerInfo>();
     private abiExplorerUpdate = 0;
@@ -159,8 +177,8 @@ export class Editor extends MonacoPane<monaco.editor.IStandaloneCodeEditor, Edit
     private debouncedEmitChange: (() => void) & _.Cancelable;
     private revealJumpStackHasElementsCtxKey: editor.IContextKey<boolean>;
 
-    constructor(hub: Hub, state: MonacoPaneState & EditorState, container: Container) {
-        super(hub, container, state);
+    override initialize(state: MonacoPaneState & EditorState): void {
+        super.initialize(state);
 
         this.alertSystem = new Alert();
         this.alertSystem.prefixMessage = 'Editor #' + this.id;
@@ -454,16 +472,6 @@ export class Editor extends MonacoPane<monaco.editor.IStandaloneCodeEditor, Edit
         this.editor.onDidChangeCursorPosition(this.onDidChangeCursorPosition.bind(this));
 
         this.eventHub.on('initialised', this.maybeEmitChange, this);
-
-        $(document).on('keyup.editable', e => {
-            if ((e.target as any) === this.domRoot.find('.monaco-placeholder .inputarea')[0]) {
-                if (e.which === 27) {
-                    this.onEscapeKey();
-                } else if (e.which === 45) {
-                    this.onInsertKey(e);
-                }
-            }
-        });
     }
 
     sendEditor(): void {
@@ -503,43 +511,11 @@ export class Editor extends MonacoPane<monaco.editor.IStandaloneCodeEditor, Edit
         this.currentCursorPosition.hide();
     }
 
-    onEscapeKey(): void {
-        if ((this.editor as any).vimInUse) {
-            // The Vim property exists at runtime but isn't in the type definitions
-            const Vim = (monacoVim.VimMode as any).Vim;
-            const currentState = Vim.maybeInitVimState_(this.vimMode);
-            if (currentState.insertMode) {
-                Vim.exitInsertMode(this.vimMode);
-            } else if (currentState.visualMode) {
-                Vim.exitVisualMode(this.vimMode, false);
-            }
-        }
-    }
-
-    onInsertKey(event: JQuery.TriggeredEvent<Document, undefined, Document, Document>): void {
-        if ((this.editor as any).vimInUse) {
-            // The Vim property exists at runtime but isn't in the type definitions
-            const Vim = (monacoVim.VimMode as any).Vim;
-            const currentState = Vim.maybeInitVimState_(this.vimMode);
-            if (!currentState.insertMode) {
-                const insertEvent = {
-                    preventDefault: event.preventDefault,
-                    stopPropagation: event.stopPropagation,
-                    browserEvent: {
-                        key: 'i',
-                        defaultPrevented: false,
-                    },
-                    keyCode: 39,
-                };
-                this.vimMode.handleKeyDown(insertEvent);
-            }
-        }
-    }
-
     enableVim(): void {
         const statusElem = this.domRoot.find('.v-status')[0];
         const vimMode = monacoVim.initVimMode(this.editor, statusElem);
         patchVimIndentLine(vimMode);
+        patchVimReplaceStack(vimMode);
         this.vimMode = vimMode;
         this.vimFlag.prop('class', 'btn btn-info');
         (this.editor as any).vimInUse = true;
@@ -581,11 +557,12 @@ export class Editor extends MonacoPane<monaco.editor.IStandaloneCodeEditor, Edit
         this.hideable = this.domRoot.find('.hideable');
 
         this.loadSaveButton = this.domRoot.find('.load-save');
-        const paneAdderDropdown = this.domRoot.find('.add-pane');
         const addCompilerButton = this.domRoot.find('.btn.add-compiler');
         this.addExecutorButton = this.domRoot.find('.btn.add-executor');
+        this.addBenchmarkButton = this.domRoot.find('.btn.add-benchmark');
         this.conformanceViewerButton = this.domRoot.find('.btn.conformance');
         const addEditorButton = this.domRoot.find('.btn.add-editor');
+        const cloneEditorButton = this.domRoot.find('.btn.clone-editor');
         const toggleVimButton = this.domRoot.find('.vim-flag');
         this.vimFlag = this.domRoot.find('.vim-flag');
         toggleVimButton.on('click', () => {
@@ -642,6 +619,10 @@ export class Editor extends MonacoPane<monaco.editor.IStandaloneCodeEditor, Edit
             return Components.getExecutor(this.id, this.currentLanguage?.id ?? '');
         };
 
+        const getBenchmarkConfig = () => {
+            return Components.getBenchmark(this.id, this.currentLanguage?.id ?? '');
+        };
+
         const getConformanceConfig = () => {
             // TODO: this doesn't pass any treeid introduced by #3360
             return Components.getConformanceView(this.id, 0, this.getSource() ?? '', this.currentLanguage?.id ?? '');
@@ -655,13 +636,13 @@ export class Editor extends MonacoPane<monaco.editor.IStandaloneCodeEditor, Edit
             return Components.getEditor(unwrap(this.settings.defaultLanguage));
         };
 
+        const getCloneEditorConfig = () => {
+            const config = getEditorConfig();
+            return {...config, componentState: {...config.componentState, source: this.getSource() ?? ''}};
+        };
+
         const addPaneOpener = (dragSource: JQuery<HTMLElement>, dragConfig) => {
-            createDragSource(this.container.layoutManager, dragSource, () => dragConfig()).on('dragStart', () => {
-                const dropdown = BootstrapUtils.getDropdownInstance(paneAdderDropdown);
-                if (dropdown) {
-                    dropdown.toggle();
-                }
-            });
+            createDragSource(this.container.layoutManager, dragSource, () => dragConfig());
 
             dragSource.on('click', () => {
                 this.hub.addToParentRowOrColumn(this.container, dragConfig());
@@ -670,8 +651,10 @@ export class Editor extends MonacoPane<monaco.editor.IStandaloneCodeEditor, Edit
 
         addPaneOpener(addCompilerButton, getCompilerConfig);
         addPaneOpener(this.addExecutorButton, getExecutorConfig);
+        addPaneOpener(this.addBenchmarkButton, getBenchmarkConfig);
         addPaneOpener(this.conformanceViewerButton, getConformanceConfig);
         addPaneOpener(addEditorButton, getEditorConfig);
+        addPaneOpener(cloneEditorButton, getCloneEditorConfig);
 
         this.initLoadSaver();
         $(this.domRoot).on('keydown', event => {
@@ -684,11 +667,6 @@ export class Editor extends MonacoPane<monaco.editor.IStandaloneCodeEditor, Edit
             this.cppInsightsButton = this.domRoot.find('.open-in-cppinsights');
             this.cppInsightsButton.on('mousedown', () => {
                 this.updateOpenInCppInsights();
-            });
-
-            this.quickBenchButton = this.domRoot.find('.open-in-quickbench');
-            this.quickBenchButton.on('mousedown', () => {
-                this.updateOpenInQuickBench();
             });
 
             this.abiExplorerButton = this.domRoot.find('.open-in-abiexplorer');
@@ -705,14 +683,11 @@ export class Editor extends MonacoPane<monaco.editor.IStandaloneCodeEditor, Edit
 
     handleCtrlS(event: JQuery.KeyDownEvent<HTMLElement, undefined, HTMLElement, HTMLElement>): void {
         event.preventDefault();
-        if (this.settings.enableCtrlStree && this.hub.hasTree()) {
-            const trees = this.hub.trees;
-            // todo: change when multiple trees are used
-            if (trees && trees.length > 0) {
-                trees[0].multifileService.includeByEditorId(this.id).then(() => {
-                    trees[0].refresh();
-                });
-            }
+        const tree = this.hub.getTree();
+        if (this.settings.enableCtrlStree && tree) {
+            tree.multifileService.includeByEditorId(this.id).then(() => {
+                tree.refresh();
+            });
         } else {
             if (this.settings.enableCtrlS === 'true') {
                 if (this.currentLanguage) loadSave.setMinimalOptions(this.getSource() ?? '', this.currentLanguage);
@@ -753,10 +728,8 @@ export class Editor extends MonacoPane<monaco.editor.IStandaloneCodeEditor, Edit
         if (options.thirdPartyIntegrationEnabled) {
             if (this.currentLanguage?.id === 'c++') {
                 this.cppInsightsButton.show();
-                this.quickBenchButton.show();
             } else {
                 this.cppInsightsButton.hide();
-                this.quickBenchButton.hide();
             }
             if (abiExplorerLanguageFor(this.currentLanguage?.id)) {
                 this.abiExplorerButton.show();
@@ -766,6 +739,8 @@ export class Editor extends MonacoPane<monaco.editor.IStandaloneCodeEditor, Edit
         }
 
         this.addExecutorButton.prop('disabled', !this.currentLanguage?.supportsExecute);
+        this.addBenchmarkButton.toggle(!!this.currentLanguage?.supportsBenchmark);
+        this.addBenchmarkButton.prop('disabled', !this.currentLanguage?.supportsExecute);
     }
 
     b64UTFEncode(str: string): string {
@@ -774,13 +749,6 @@ export class Editor extends MonacoPane<monaco.editor.IStandaloneCodeEditor, Edit
                 return String.fromCharCode(Number.parseInt(v, 16));
             }),
         ).toString('base64');
-    }
-
-    asciiEncodeJsonText(json: string): string {
-        return json.replace(/[\u007F-\uFFFF]/g, chr => {
-            // json unicode escapes must always be 4 characters long, so pad with leading zeros
-            return '\\u' + ('0000' + chr.charCodeAt(0).toString(16)).substring(-4);
-        });
     }
 
     getCompilerStates(): any[] {
@@ -855,98 +823,6 @@ export class Editor extends MonacoPane<monaco.editor.IStandaloneCodeEditor, Edit
             const link = 'https://cppinsights.io/lnk?code=' + codeData + '&std=' + cppStd + '&rev=1.0';
 
             this.cppInsightsButton.attr('href', link);
-        }
-    }
-
-    cleanupSemVer(semver: string): string | null {
-        if (semver) {
-            const semverStr = semver.toString();
-            if (semverStr !== '' && !semverStr.includes('(')) {
-                const vercomps = semverStr.split('.');
-                return vercomps[0] + '.' + (vercomps[1] ? vercomps[1] : '0');
-            }
-        }
-
-        return null;
-    }
-
-    async updateOpenInQuickBench(): Promise<void> {
-        if (options.thirdPartyIntegrationEnabled) {
-            type QuickBenchState = {
-                text?: string;
-                compiler?: string;
-                optim?: string;
-                cppVersion?: string;
-                lib?: string;
-            };
-
-            const quickBenchState: QuickBenchState = {
-                text: this.getSource(),
-            };
-
-            const compilers = this.getCompilerStates();
-
-            for (const compiler of compilers) {
-                let knownCompiler = false;
-
-                const compilerExtInfo = unwrap(
-                    await this.hub.compilerService.findCompiler(this.currentLanguage?.id ?? '', compiler.compiler),
-                );
-                const semver = this.cleanupSemVer(compilerExtInfo.semver);
-                let groupOrName = compilerExtInfo.baseName || compilerExtInfo.groupName || compilerExtInfo.name;
-                if (semver && groupOrName) {
-                    groupOrName = groupOrName.toLowerCase();
-                    if (groupOrName.includes('gcc')) {
-                        quickBenchState.compiler = 'gcc-' + semver;
-                        knownCompiler = true;
-                    } else if (groupOrName.includes('clang')) {
-                        quickBenchState.compiler = 'clang-' + semver;
-                        knownCompiler = true;
-                    }
-                }
-
-                if (knownCompiler) {
-                    const match = compiler.options.match(/-(O([0-3sg]|fast))/);
-                    if (match !== null) {
-                        if (match[2] === 'fast') {
-                            quickBenchState.optim = 'F';
-                        } else {
-                            quickBenchState.optim = match[2].toUpperCase();
-                        }
-                    }
-
-                    if (
-                        compiler.options.indexOf('-std=c++11') !== -1 ||
-                        compiler.options.indexOf('-std=gnu++11') !== -1
-                    ) {
-                        quickBenchState.cppVersion = '11';
-                    } else if (
-                        compiler.options.indexOf('-std=c++14') !== -1 ||
-                        compiler.options.indexOf('-std=gnu++14') !== -1
-                    ) {
-                        quickBenchState.cppVersion = '14';
-                    } else if (
-                        compiler.options.indexOf('-std=c++17') !== -1 ||
-                        compiler.options.indexOf('-std=gnu++17') !== -1
-                    ) {
-                        quickBenchState.cppVersion = '17';
-                    } else if (
-                        compiler.options.indexOf('-std=c++2a') !== -1 ||
-                        compiler.options.indexOf('-std=gnu++2a') !== -1
-                    ) {
-                        quickBenchState.cppVersion = '20';
-                    }
-
-                    if (compiler.options.indexOf('-stdlib=libc++') !== -1) {
-                        quickBenchState.lib = 'llvm';
-                    }
-                }
-            }
-
-            const link =
-                'https://quick-bench.com/#' +
-                Buffer.from(this.asciiEncodeJsonText(JSON.stringify(quickBenchState))).toString('base64');
-            this.quickBenchButton.attr('href', link);
         }
     }
 
@@ -1490,23 +1366,37 @@ export class Editor extends MonacoPane<monaco.editor.IStandaloneCodeEditor, Edit
         this.eventHub.emit('colours', this.id, colours, this.settings.colourScheme);
     }
 
+    // A link can carry the source without its language. Take the language the first compiler or executor pane
+    // that opens on this editor resolves to: its own language if it has one, otherwise its compiler's.
+    private async takeLanguageFromPane(pane: Compiler | Executor | undefined): Promise<void> {
+        if (!pane) return;
+        // With neither, processFromLangAndCompiler would answer with the first language there is.
+        const result =
+            pane.originalLang || pane.originalCompilerId
+                ? await this.hub.compilerService.processFromLangAndCompiler(
+                      pane.originalLang ?? null,
+                      pane.originalCompilerId,
+                  )
+                : null;
+        if (!this.waitingForLanguage) return;
+        if (result?.langId && result.langId !== this.currentLanguage?.id) {
+            // onLanguageChange stops the wait, and has to see it still on to keep the link's source.
+            this.changeLanguage(result.langId);
+        } else {
+            // Nothing will change, so no change event will stop the wait.
+            this.waitingForLanguage = false;
+        }
+    }
+
     async onCompilerOpen(compilerId: number, editorId: number, treeId: number | boolean): Promise<void> {
         if (editorId === this.id) {
             // On any compiler open, rebroadcast our state in case they need to know it.
             if (this.waitingForLanguage) {
-                const glCompiler = _.find(
+                const glCompiler: Compiler | undefined = _.find(
                     this.container.layoutManager.root.getComponentsByName('compiler'),
                     c => c.id === compilerId,
                 );
-                if (glCompiler) {
-                    const result = await this.hub.compilerService.processFromLangAndCompiler(
-                        null,
-                        glCompiler.originalCompilerId,
-                    );
-                    if (result?.compiler) {
-                        this.changeLanguage(result.compiler.lang);
-                    }
-                }
+                await this.takeLanguageFromPane(glCompiler);
             }
 
             if (typeof treeId === 'number' && treeId > 0) {
@@ -1542,10 +1432,21 @@ export class Editor extends MonacoPane<monaco.editor.IStandaloneCodeEditor, Edit
         }
     }
 
-    onExecutorOpen(executorId: number, editorId: boolean | number): void {
+    async onExecutorOpen(executorId: number, editorId: boolean | number): Promise<void> {
         if (editorId === this.id) {
-            this.maybeEmitChange(true);
+            // Before the lookup, so an executorClose that arrives while it is pending is not undone.
             this.ourExecutors[executorId] = true;
+            if (this.waitingForLanguage) {
+                const glExecutor: Executor | undefined = _.find(
+                    [
+                        ...this.container.layoutManager.root.getComponentsByName('executor'),
+                        ...this.container.layoutManager.root.getComponentsByName('benchmark'),
+                    ],
+                    e => e.id === executorId,
+                );
+                await this.takeLanguageFromPane(glExecutor);
+            }
+            this.maybeEmitChange(true);
         }
     }
 
@@ -1626,15 +1527,15 @@ export class Editor extends MonacoPane<monaco.editor.IStandaloneCodeEditor, Edit
         const widgets = _.compact(
             output.map(obj => {
                 if (!obj.tag) return undefined;
+                const tree = this.hub.getTree();
 
-                const trees = this.hub.trees;
-                if (trees && trees.length > 0) {
+                if (tree) {
                     if (obj.tag.file) {
-                        if (this.id !== trees[0].multifileService.getEditorIdByFilename(obj.tag.file)) {
+                        if (this.id !== tree.multifileService.getEditorIdByFilename(obj.tag.file)) {
                             return undefined;
                         }
                     } else {
-                        if (this.id !== trees[0].multifileService.getMainSourceEditorId()) {
+                        if (this.id !== tree.multifileService.getMainSourceEditorId()) {
                             return undefined;
                         }
                     }
@@ -1671,7 +1572,7 @@ export class Editor extends MonacoPane<monaco.editor.IStandaloneCodeEditor, Edit
                 }
 
                 const diag: monaco.editor.IMarkerData = {
-                    severity: obj.tag.severity,
+                    severity: markerSeverity(obj.tag.severity),
                     message: obj.tag.text,
                     source: obj.sourcePane,
                     startLineNumber: lineBegin ?? 0,
@@ -2030,7 +1931,8 @@ export class Editor extends MonacoPane<monaco.editor.IStandaloneCodeEditor, Edit
                     this.maybeEmitChange(true);
                 }
             }
-            this.waitingForLanguage = false;
+            // The constructor sets the initial language through here: keep waiting for a pane to name the real one.
+            if (!firstTime) this.waitingForLanguage = false;
         }
     }
 
