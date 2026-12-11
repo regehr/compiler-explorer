@@ -43,6 +43,15 @@ const timeoutAdvice = `There are a few things you can try:
 
 - reduce variable widths, for example to i16, i8, or i4`;
 
+// LLVM's option parser takes one dash or two, and the value either after = or as the next argument.
+const asmInputFlagRe = /^--?asm-input(?:=|$)/;
+
+export const asmInputWarning = `WARNING: backend-tv is checking the assembly you supplied
+(--asm-input) instead of LLVM's own output. This mode is
+experimental.
+
+`;
+
 // backend-tv already assumes inputs are neither undef nor poison, so the undef advice doesn't apply to it.
 export const backendTvTimeoutMessage = `backend-tv timed out while processing your query.
 ${timeoutAdvice}`;
@@ -144,9 +153,11 @@ export class BackendTvCompiler extends AliveTvCompiler {
         execOptions ??= this.getDefaultExecOptions();
         execOptions.customCwd ??= path.dirname(inputFilename);
 
-        const result = await this.exec(compiler, options, execOptions);
+        const asmInput = await this.chooseAsmInput(path.dirname(inputFilename), options);
+        const result = await this.exec(compiler, [...asmInput.args, ...options], execOptions);
         // Only stdout and stderr are masked for us, so a report bound for the output file has to be masked here.
-        const report = (result.stdout + result.stderr).split(result.filenameTransform(inputFilename)).join('<source>');
+        const masked = (result.stdout + result.stderr).split(result.filenameTransform(inputFilename)).join('<source>');
+        const report = asmInput.preamble + masked;
 
         await fs.writeFile(this.getOutputFilename(path.dirname(inputFilename), this.outputFilebase), report);
         result.stdout = '';
@@ -156,6 +167,27 @@ export class BackendTvCompiler extends AliveTvCompiler {
             ...this.transformToCompilationResult(result, inputFilename),
             languageId: this.getCompilerResultLanguageId(filters),
         };
+    }
+
+    /**
+     * Files sent with the IR (from a Tree pane) are written next to it, so a single .s among them is the assembly to
+     * check, which saves the user naming it. The path is relative because backend-tv runs in that directory, which
+     * nsjail mounts somewhere else. The preamble goes at the top of the report.
+     */
+    async chooseAsmInput(dir: string, options: string[]): Promise<{args: string[]; preamble: string}> {
+        if (options.some(option => asmInputFlagRe.test(option))) return {args: [], preamble: asmInputWarning};
+
+        const entries = await fs.readdir(dir, {withFileTypes: true});
+        const asmFiles = entries.filter(entry => entry.isFile() && entry.name.endsWith('.s')).map(e => e.name);
+        if (asmFiles.length === 1) return {args: [`--asm-input=${asmFiles[0]}`], preamble: asmInputWarning};
+        if (asmFiles.length > 1) {
+            const names = asmFiles.sort().join(', ');
+            const preamble =
+                `Note: found several .s files (${names}), so none was used.\n` +
+                'Pass --asm-input=<file> to check one of them.\n\n';
+            return {args: [], preamble};
+        }
+        return {args: [], preamble: ''};
     }
 
     override postCompilationPreCacheHook(result: CompilationResult): CompilationResult {

@@ -37,10 +37,17 @@ define i32 @main() {
 ; is again correct.
 
 ; other available tools:
-; - llubi
-; - alive-exec
+; - llubi -- undefined-behavior-aware interpreter
+; - alive-exec -- Alive-based UB-aware interpreter
 ; - backend-tv -- experimental translation validation
-;   for the RV64 and AArch64 backends
+;   for RV64 and AArch64 backends
+
+; By default, backend-tv will invoke the appropriate
+; LLVM backend, but you can alternatively provide
+; your own assembly. To do this, open a Tree (IDE mode)
+; pane, keep the IR in example.ll, and add one .s file
+; next to it. Here's an example:
+; https://alive2.llvm.org/ce/z/nq4odW
 
 ; HINT: If you are running into timeouts, please
 ; consider passing the --disable-undef-input flag

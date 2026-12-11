@@ -28,7 +28,7 @@ import path from 'node:path';
 import {afterEach, beforeAll, describe, expect, it, vi} from 'vitest';
 
 import {CompilationEnvironment} from '../lib/compilation-env.js';
-import {aliveTimeoutMessage, backendTvTimeoutMessage} from '../lib/compilers/alive-tv.js';
+import {aliveTimeoutMessage, asmInputWarning, backendTvTimeoutMessage} from '../lib/compilers/alive-tv.js';
 import {AliveExecCompiler, AliveTvCompiler, BackendTvCompiler, getCompilerTypeByKey} from '../lib/compilers/index.js';
 import type {CompilationResult, ExecutionOptionsWithEnv} from '../types/compilation/compilation.interfaces.js';
 import type {UnprocessedExecResult} from '../types/execution/execution.interfaces.js';
@@ -202,15 +202,22 @@ describe('backend-tv compiler', () => {
         };
     }
 
-    async function run(compiler: BackendTvCompiler, makeResult: (inputFilename: string) => UnprocessedExecResult) {
+    async function run(
+        compiler: BackendTvCompiler,
+        makeResult: (inputFilename: string) => UnprocessedExecResult,
+        {files = [] as string[], userOptions = [] as string[]} = {},
+    ) {
         const dir = newTempDir();
         const inputFilename = path.join(dir, 'example.ll');
-        vi.spyOn(compiler, 'exec').mockResolvedValue(makeResult(inputFilename));
-        const result = await compiler.runCompiler('/opt/alive2/backend-tv', ['--terse', inputFilename], inputFilename, {
+        await fs.writeFile(inputFilename, 'define void @f() {\n  ret void\n}\n');
+        for (const file of files) await fs.writeFile(path.join(dir, file), '');
+        const exec = vi.spyOn(compiler, 'exec').mockResolvedValue(makeResult(inputFilename));
+        const options = ['--terse', ...userOptions, inputFilename];
+        const result = await compiler.runCompiler('/opt/alive2/backend-tv', options, inputFilename, {
             env: {},
         } as ExecutionOptionsWithEnv);
         const outputFile = await fs.readFile(compiler.getOutputFilename(dir, compiler.outputFilebase), 'utf8');
-        return {result, outputFile};
+        return {result, outputFile, args: exec.mock.calls[0][1], inputFilename};
     }
 
     afterEach(() => vi.restoreAllMocks());
@@ -262,6 +269,63 @@ describe('backend-tv compiler', () => {
             makeExecResult(0, 'Summary:\n', `Could not read bitcode from '${inputFilename}'\n`),
         );
         expect(outputFile).toBe("Summary:\nCould not read bitcode from '<source>'\n");
+    });
+
+    // ---- Assembly supplied by the user ----
+
+    it('should check the IR against nothing but its own codegen when no .s file comes with it', async () => {
+        const {args, inputFilename, outputFile} = await run(makeCompiler(), () => makeExecResult(0, 'ok\n'), {
+            files: ['notes.txt'],
+        });
+        expect(args).toEqual(['--terse', inputFilename]);
+        expect(outputFile).toBe('ok\n');
+    });
+
+    it('should check a lone .s file sent with the IR, by a path relative to where backend-tv runs', async () => {
+        const {args, inputFilename} = await run(makeCompiler(), () => makeExecResult(0, 'ok\n'), {files: ['tgt.s']});
+        expect(args).toEqual(['--asm-input=tgt.s', '--terse', inputFilename]);
+    });
+
+    it('should warn at the top of the report that supplied assembly is checked less reliably', async () => {
+        const {outputFile} = await run(makeCompiler(), () => makeExecResult(0, 'ok\n'), {files: ['tgt.s']});
+        expect(outputFile).toBe(`${asmInputWarning}ok\n`);
+    });
+
+    it('should keep the warning with the report when backend-tv fails', async () => {
+        const {result} = await run(makeCompiler(), () => makeExecResult(1, 'ERROR: could not parse\n'), {
+            files: ['tgt.s'],
+        });
+        const stderr = result.stderr.map(line => line.text);
+        expect(stderr[0]).toBe(asmInputWarning.split('\n')[0]);
+        expect(stderr).toContain('ERROR: could not parse');
+    });
+
+    it.each([['--asm-input=mine.s'], ['-asm-input=mine.s'], ['--asm-input', 'mine.s']])(
+        'should leave the choice to a user who names the file (%s)',
+        async (...userOptions) => {
+            const {args, inputFilename, outputFile} = await run(makeCompiler(), () => makeExecResult(0, 'ok\n'), {
+                files: ['tgt.s', 'mine.s'],
+                userOptions,
+            });
+            expect(args).toEqual(['--terse', ...userOptions, inputFilename]);
+            expect(outputFile).toBe(`${asmInputWarning}ok\n`);
+        },
+    );
+
+    it('should use none of several .s files, and say how to pick one', async () => {
+        const {args, inputFilename, outputFile} = await run(makeCompiler(), () => makeExecResult(0, 'ok\n'), {
+            files: ['b.s', 'a.s'],
+        });
+        expect(args).toEqual(['--terse', inputFilename]);
+        expect(outputFile).toContain('found several .s files (a.s, b.s)');
+        expect(outputFile).not.toContain('WARNING');
+    });
+
+    it('should ignore a directory whose name ends in .s', async () => {
+        const compiler = makeCompiler();
+        const dir = newTempDir();
+        await fs.mkdir(path.join(dir, 'dir.s'));
+        expect(await compiler.chooseAsmInput(dir, [])).toEqual({args: [], preamble: ''});
     });
 
     it('should replace the output with its own advice when backend-tv times out', () => {
