@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Update the Alive2 Compiler Explorer instance to the latest LLVM main and Alive2 arm-tv.
+"""Update the Alive2 Compiler Explorer instance with LLVM main, Alive2 arm-tv and CIRE_LLVM.
 
 Run as yourself (not root); it calls sudo only for the steps that touch /opt and systemd.
 
@@ -27,6 +27,10 @@ ALIVE2_BRANCH = "arm-tv"
 
 # The Alive2 binaries Compiler Explorer runs, built and installed into each release
 ALIVE2_TOOLS = ["alive-tv", "alive-exec", "backend-tv"]
+
+CIRE_SRC = Path.home() / "CIRE"
+CIRE_REPO = "https://github.com/caydenlund/CIRE.git"
+CIRE_BRANCH = "master"
 
 # Leave most cores to the running Compiler Explorer instance
 JOBS = 16
@@ -58,6 +62,7 @@ define i32 @f(i32 %x, i32 %y) {
 }
 """
 CLANG_TEST = "#include <stdint.h>\nint32_t f(int32_t x) { return x + 1; }\n"
+CIRE_TEST = "double cire_smoke(double x) { return x * x; }\n"
 
 
 class Failed(Exception):
@@ -111,8 +116,14 @@ def main():
     release = time.strftime("%Y%m%d-%H%M%S")
     rel = RELEASES / release
     me = getpass.getuser()
+    llvm_prefix = rel / "latest-llvm"
+    llvm_dir_arg = f"-DLLVM_DIR={llvm_prefix}/lib/cmake/llvm"
+    ibex_prefix = Path(os.environ.get("IBEX_INSTALL_DIR") or "/opt/ibex").expanduser().resolve()
 
     step("Preflight checks")
+    if not (ibex_prefix / "include/ibex").is_dir():
+        raise Failed(f"IBEX headers not found under {ibex_prefix}/include/ibex. "
+                     "Set IBEX_INSTALL_DIR to the IBEX installation prefix.")
     preflight()
 
     step("Pulling LLVM main")
@@ -123,12 +134,18 @@ def main():
         run(["git", "clone", "-b", ALIVE2_BRANCH, ALIVE2_REPO, ALIVE2_SRC], "cloning Alive2")
     git_pull(ALIVE2_SRC, ALIVE2_BRANCH)
 
+    step(f"Updating CIRE {CIRE_BRANCH}")
+    if CIRE_SRC.exists():
+        git_pull(CIRE_SRC, CIRE_BRANCH)
+    else:
+        run(["git", "clone", "-b", CIRE_BRANCH, CIRE_REPO, CIRE_SRC], "cloning CIRE")
+
     step("Building LLVM")
     run(["ninja", "-C", LLVM_BUILD, "-j", JOBS], "LLVM build")
 
-    step(f"Installing LLVM into {rel}/latest-llvm")
+    step(f"Installing LLVM into {llvm_prefix}")
     run(["sudo", "install", "-d", "-o", me, "-g", me, rel], f"creating {rel}")
-    run(["cmake", "--install", LLVM_BUILD, "--prefix", rel / "latest-llvm"], "LLVM install")
+    run(["cmake", "--install", LLVM_BUILD, "--prefix", llvm_prefix], "LLVM install")
 
     step("Building Alive2 against the new LLVM")
     # LLVM moves to a new directory every run, so start from a clean Alive2 build dir
@@ -144,12 +161,21 @@ def main():
     cxx_flags = " ".join(["-Wno-error", *(f"-I{d}" for d in private_includes)])
     # ASLP needs ANTLR, aslp-cpp and a running aslp-server; without it the AArch64 lifter uses its own semantics
     run(["cmake", "-G", "Ninja", "-S", ALIVE2_SRC, "-B", ALIVE2_BUILD, "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_TV=1",
-         "-DENABLE_ASLP=OFF", f"-DCMAKE_CXX_FLAGS={cxx_flags}", f"-DLLVM_DIR={rel}/latest-llvm/lib/cmake/llvm"],
+         "-DENABLE_ASLP=OFF", f"-DCMAKE_CXX_FLAGS={cxx_flags}", llvm_dir_arg],
         "Alive2 configure")
     run(["ninja", "-C", ALIVE2_BUILD, "-j", JOBS, *ALIVE2_TOOLS], "Alive2 build")
     (rel / "alive2" / "build").mkdir(parents=True)
     for tool in ALIVE2_TOOLS:
         shutil.copy2(ALIVE2_BUILD / tool, rel / "alive2" / "build" / tool)
+
+    step("Building CIRE_LLVM against the new LLVM")
+    # Put CIRE_LLVM next to clang so both switch to the new release with the same symlink.
+    with tempfile.TemporaryDirectory(prefix="ce-build-", dir=CIRE_SRC) as cire_build:
+        run(["cmake", "-G", "Ninja", "-S", CIRE_SRC, "-B", cire_build, "-DCMAKE_BUILD_TYPE=Release",
+             "-DCIRE_ENABLE_LLVM_FRONTEND=ON", llvm_dir_arg, f"-DIBEX_INSTALL_DIR={ibex_prefix}"],
+            "CIRE configure")
+        run(["ninja", "-C", cire_build, "-j", JOBS, "CIRE_LLVM"], "CIRE_LLVM build")
+        shutil.copy2(Path(cire_build) / "CIRE_LLVM", llvm_prefix / "bin" / "CIRE_LLVM")
 
     step("Smoke-testing the new release")
     run([rel / "latest-llvm/bin/clang", "-O2", "-S", "-emit-llvm", "-x", "c", "-", "-o", "/dev/null"],
@@ -178,6 +204,12 @@ def main():
                       f"backend-tv {backend} smoke test", capture_output=True, text=True).stdout
             if "seems to be correct" not in out:
                 raise Failed(f"backend-tv {backend} smoke test gave unexpected output:\n{out}")
+    with tempfile.TemporaryDirectory(prefix="cire-smoke-") as smoke_dir:
+        ir = Path(smoke_dir) / "smoke.ll"
+        run([llvm_prefix / "bin/clang", "-O1", "-S", "-emit-llvm", "-x", "c", "-", "-o", ir],
+            "generating LLVM IR for CIRE smoke test", input=CIRE_TEST, text=True)
+        run([llvm_prefix / "bin/CIRE_LLVM", ir, "--function", "cire_smoke", "--default-domain=[1,2]", "--stdout"],
+            "CIRE_LLVM smoke test")
     run(["sudo", "chown", "-R", "root:root", rel], "making the release root-owned")
 
     # Point of no return: everything below touches production
