@@ -1,0 +1,18 @@
+--- soplex-4.0.2/src/soplex/datahashtable.h
++++ soplex-4.0.2/src/soplex/datahashtable.h
+@@ -22,2 +22,3 @@
+ #include <iostream>
++#include <cstring>
+ #include <assert.h>
+@@ -346,3 +347,3 @@
+       m_hashsize = base.m_hashsize;
+-      primes = base.primes;
++      std::memmove(primes, base.primes, base.nprimes * sizeof(*primes));
+       nprimes = base.nprimes;
+@@ -361,5 +362,5 @@
+       , m_hashsize(base.m_hashsize)
+-      , primes(base.primes)
+       , nprimes(base.nprimes)
+    {
++      std::memmove(primes, base.primes, nprimes * sizeof(*primes));
+       assert(m_memfactor > 1.0);

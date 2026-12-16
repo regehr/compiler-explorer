@@ -1,6 +1,6 @@
 # Alive2 Compiler Explorer instance
 
-This fork runs Compiler Explorer as a public front end for `alive-tv`, `alive-exec` and `llubi`, with LLVM IR as the
+This fork runs Compiler Explorer as a public front end for `alive-tv`, `alive-exec`, `llubi`, and `CIRE_LLVM`, with LLVM IR as the
 default language and C/C++ via clang trunk. Execution is off, and every compiler invocation runs inside nsjail.
 
 ## Where the configuration lives
@@ -14,6 +14,7 @@ default language and C/C++ via clang trunk. Execution is off, and every compiler
 | Alive2 compiler types    | `lib/compilers/alive-tv.ts`              |                                               |
 | IR interpreter base      | `lib/compilers/ir-interpreter.ts`        |                                               |
 | `llubi` compiler type    | `lib/compilers/llubi.ts`                 |                                               |
+| CIRE compiler type       | `lib/compilers/cire-llvm.ts`             |                                               |
 
 Avoid `etc/config/*.local.properties`: they are gitignored and override the `alive2` files.
 

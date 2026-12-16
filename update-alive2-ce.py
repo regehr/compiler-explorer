@@ -198,16 +198,17 @@ def main():
     shutil.rmtree(ALIVE2_BUILD, ignore_errors=True)
     # Alive2 builds with -Werror, and GCC 12 has false-positive -Wrestrict warnings in libstdc++'s std::string;
     # Alive2 puts our CMAKE_CXX_FLAGS after its own, so -Wno-error wins.
-    # backend-tv's lifter, which arm-tv links into every tool, includes LLVM's private AArch64 headers (some of
+    # backend-tv's lifter, which arm-tv links into every tool, includes LLVM's private target headers (some of
     # them generated), and cmake --install doesn't ship those. Take them from the source and build trees that
     # were just installed, so they match exactly. Only headers come from there: linking and RPATH still use the
     # release, because the build tree's shared libraries change under us on the next run.
     private_includes = [LLVM_SRC / "llvm/lib", LLVM_SRC / "llvm/lib/Target/AArch64",
-                        LLVM_BUILD / "lib", LLVM_BUILD / "lib/Target/AArch64"]
+                        LLVM_SRC / "llvm/lib/Target/RISCV", LLVM_BUILD / "lib",
+                        LLVM_BUILD / "lib/Target/AArch64", LLVM_BUILD / "lib/Target/RISCV"]
     cxx_flags = " ".join(["-Wno-error", *(f"-I{d}" for d in private_includes)])
     # ASLP needs ANTLR, aslp-cpp and a running aslp-server; without it the AArch64 lifter uses its own semantics
     run(["cmake", "-G", "Ninja", "-S", ALIVE2_SRC, "-B", ALIVE2_BUILD, "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_TV=1",
-         "-DENABLE_ASLP=OFF", f"-DCMAKE_CXX_FLAGS={cxx_flags}", llvm_dir_arg],
+         "-DENABLE_ASLP=OFF", "-DLLVM_REQUIRES_EH=ON", f"-DCMAKE_CXX_FLAGS={cxx_flags}", llvm_dir_arg],
         "Alive2 configure")
     run(["ninja", "-C", ALIVE2_BUILD, "-j", JOBS, *ALIVE2_TOOLS], "Alive2 build")
     (rel / "alive2" / "build").mkdir(parents=True)
