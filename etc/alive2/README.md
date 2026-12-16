@@ -35,7 +35,8 @@ Avoid `etc/config/*.local.properties`: they are gitignored and override the `ali
 
 Run `python3 update-alive2-ce.py` on the deployment host to update LLVM, Alive2 and CIRE together.
 The script builds the `CIRE_LLVM` target from `caydenlund/CIRE`'s `master` branch and stages it in `latest-llvm/bin`.
-Install IBEX with SoPlex first and set `IBEX_INSTALL_DIR` if its prefix differs from `/opt/ibex`.
+It uses IBEX from `IBEX_INSTALL_DIR` or `/opt/ibex`; if neither is installed, it installs the Docker build's
+`ibex-2.8.9` configuration with SoPlex into `/opt/ibex`.
 
 To update Compiler Explorer itself, run:
 

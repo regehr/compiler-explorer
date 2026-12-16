@@ -10,6 +10,7 @@ to it. If anything fails before that point, the running instance is untouched.
 
 import getpass
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -31,6 +32,11 @@ ALIVE2_TOOLS = ["alive-tv", "alive-exec", "backend-tv"]
 CIRE_SRC = Path.home() / "CIRE"
 CIRE_REPO = "https://github.com/caydenlund/CIRE.git"
 CIRE_BRANCH = "master"
+
+# Keep this in sync with the IBEX build stage in Dockerfile.
+IBEX_REPO = "https://github.com/ibex-team/ibex-lib.git"
+IBEX_REF = "ibex-2.8.9"
+IBEX_PREFIX = Path("/opt/ibex")
 
 # Leave most cores to the running Compiler Explorer instance
 JOBS = 16
@@ -111,6 +117,44 @@ def preflight():
     run(["sudo", "-v"], "sudo")
 
 
+def ibex_installation():
+    prefixes = []
+    configured_prefix = os.environ.get("IBEX_INSTALL_DIR")
+    if configured_prefix:
+        prefixes.append(Path(configured_prefix).expanduser().resolve())
+    prefixes.append(IBEX_PREFIX)
+
+    for prefix in prefixes:
+        if (prefix / "include/ibex").is_dir():
+            return prefix
+    return None
+
+
+def build_ibex():
+    if platform.system() != "Linux" or platform.machine() not in ("x86_64", "amd64"):
+        raise Failed("building IBEX with GAOL requires a Linux amd64 host")
+
+    step(f"Installing prerequisites for IBEX {IBEX_REF}")
+    run(["sudo", "apt-get", "update"], "updating apt package lists for IBEX")
+    run(["sudo", "apt-get", "install", "-y", "--no-install-recommends", "bison", "build-essential",
+         "ca-certificates", "flex", "git", "libgmp-dev", "python-is-python3"],
+        "installing IBEX prerequisites")
+
+    with tempfile.TemporaryDirectory(prefix="ibex-build-") as ibex_build:
+        ibex_src = Path(ibex_build) / "ibex"
+        step(f"Downloading IBEX {IBEX_REF}")
+        run(["git", "clone", "--depth=1", "--branch", IBEX_REF, IBEX_REPO, ibex_src], "cloning IBEX")
+        step(f"Building IBEX {IBEX_REF}")
+        run([ibex_src / "waf", "configure", "-j", JOBS, f"--prefix={IBEX_PREFIX}", "--lp-lib=soplex"],
+            "configuring IBEX")
+        run([ibex_src / "waf", "build", "-j", JOBS], "building IBEX")
+        run(["sudo", ibex_src / "waf", "install"], f"installing IBEX into {IBEX_PREFIX}")
+
+    if not (IBEX_PREFIX / "include/ibex").is_dir():
+        raise Failed(f"IBEX installation did not create headers under {IBEX_PREFIX}/include/ibex")
+    return IBEX_PREFIX
+
+
 def main():
     start = time.time()
     release = time.strftime("%Y%m%d-%H%M%S")
@@ -118,13 +162,15 @@ def main():
     me = getpass.getuser()
     llvm_prefix = rel / "latest-llvm"
     llvm_dir_arg = f"-DLLVM_DIR={llvm_prefix}/lib/cmake/llvm"
-    ibex_prefix = Path(os.environ.get("IBEX_INSTALL_DIR") or "/opt/ibex").expanduser().resolve()
 
     step("Preflight checks")
-    if not (ibex_prefix / "include/ibex").is_dir():
-        raise Failed(f"IBEX headers not found under {ibex_prefix}/include/ibex. "
-                     "Set IBEX_INSTALL_DIR to the IBEX installation prefix.")
     preflight()
+
+    ibex_prefix = ibex_installation()
+    if ibex_prefix is None:
+        ibex_prefix = build_ibex()
+    else:
+        step(f"Using IBEX from {ibex_prefix}")
 
     step("Pulling LLVM main")
     git_pull(LLVM_SRC, "main")
