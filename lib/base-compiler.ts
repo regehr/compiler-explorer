@@ -4029,6 +4029,13 @@ export class BaseCompiler {
         const optionsError = this.checkOptions(options);
         if (optionsError) throw optionsError;
 
+        // supportsExecute is otherwise only advertised to clients, not enforced: refuse to run code on a
+        // compiler that doesn't support it, whichever route (API, MCP) asked. Logged so attempts can be counted.
+        if ((filters?.execute || backendOptions?.executorRequest) && !this.compiler.supportsExecute) {
+            logger.warn(`Refused execution request for compiler ${this.compiler.id}: execution is not supported`);
+            throw `Execution is not supported for compiler ${this.compiler.id}`;
+        }
+
         // Request parsing has already rejected a bad filename; reaching here with one is a bug.
         assert(utils.checkCustomOutputFilename(backendOptions.customOutputFilename) === null, 'Invalid filename');
 

@@ -57,7 +57,15 @@ const languages = {'c++': {id: 'c++'}} as const;
 
 const SOURCE = '#include <cstdio>\nint main() { std::puts("hi"); return 0; }\n';
 
-const COMPILER_INFO = {id: 'g161', exe: '/dev/null', lang: 'c++' as const, options: '', supportsBinary: true};
+// supportsExecute as compiler-finder would set it for this compiler: compile() refuses to run code without it.
+const COMPILER_INFO = {
+    id: 'g161',
+    exe: '/dev/null',
+    lang: 'c++' as const,
+    options: '',
+    supportsBinary: true,
+    supportsExecute: true,
+};
 
 // All the key holds of the compiler.
 const KEY_COMPILER = {id: 'g161'};
@@ -882,6 +890,13 @@ describe('Compilation cache key', () => {
 
             expect(withInput.hash).toEqual(plain.hash);
             expect(withInput.gets[1]).not.toEqual(plain.gets[1]);
+        });
+
+        it('is refused for a compiler without supportsExecute', async () => {
+            for (const body of [compilerPaneBody({filters: {execute: true}}), executorPaneBody()]) {
+                const run = recordCacheKeys(body, {info: {supportsExecute: false}, answer: alwaysHit});
+                await expect(run).rejects.toBe('Execution is not supported for compiler g161');
+            }
         });
     });
 
