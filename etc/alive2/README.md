@@ -1,6 +1,6 @@
 # Alive2 Compiler Explorer instance
 
-This fork runs Compiler Explorer as a public front end for `alive-tv`, `alive-exec` and `llubi`, with LLVM IR as the
+This fork runs Compiler Explorer as a public front end for `alive-tv`, `alive-exec`, `llubi`, and `CIRE_LLVM`, with LLVM IR as the
 default language and C/C++ via clang trunk. Execution is off, and every compiler invocation runs inside nsjail.
 
 ## Where the configuration lives
@@ -14,6 +14,7 @@ default language and C/C++ via clang trunk. Execution is off, and every compiler
 | Alive2 compiler types    | `lib/compilers/alive-tv.ts`              |                                               |
 | IR interpreter base      | `lib/compilers/ir-interpreter.ts`        |                                               |
 | `llubi` compiler type    | `lib/compilers/llubi.ts`                 |                                               |
+| CIRE compiler type       | `lib/compilers/cire-llvm.ts`             |                                               |
 
 Avoid `etc/config/*.local.properties`: they are gitignored and override the `alive2` files.
 
@@ -32,6 +33,13 @@ Avoid `etc/config/*.local.properties`: they are gitignored and override the `ali
    `systemctl daemon-reload && systemctl enable --now compiler-explorer` and `nginx -t && systemctl reload nginx`.
 
 ## Updating
+
+Run `python3 update-alive2-ce.py` on the deployment host to update LLVM, Alive2 and CIRE together.
+The script builds the `CIRE_LLVM` target from `caydenlund/CIRE`'s `master` branch and stages it in `latest-llvm/bin`.
+It uses IBEX from `IBEX_INSTALL_DIR` or `/opt/ibex`; if neither is installed, it installs the Docker build's
+`ibex-2.8.9` configuration with SoPlex into `/opt/ibex`.
+
+To update Compiler Explorer itself, run:
 
 ```sh
 git pull && npm ci && npm run webpack && npm run ts-compile
