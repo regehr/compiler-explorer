@@ -199,6 +199,7 @@ export {TypeScriptNativeCompiler} from './typescript-native.js';
 export {VCompiler} from './v.js';
 export {V8Compiler} from './v8.js';
 export {ValaCompiler} from './vala.js';
+export {VeirInterpretCompiler} from './veir-interpret.js';
 export {VyperCompiler} from './vyper.js';
 export {WangCompiler} from './wang.js';
 export {WasmtimeCompiler} from './wasmtime.js';

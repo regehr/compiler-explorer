@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
-"""Update the Alive2 Compiler Explorer instance to the latest LLVM main and Alive2 arm-tv.
+"""Update the Alive2 Compiler Explorer instance to the latest LLVM main, Alive2 arm-tv and VeIR main.
 
 Run as yourself (not root); it calls sudo only for the steps that touch /opt and systemd.
 
-Everything is built and tested into a new directory /opt/compiler-explorer/releases/<timestamp>. Only once that
-has fully succeeded are /opt/compiler-explorer/latest-llvm and /opt/compiler-explorer/alive2 (symlinks) switched over
-to it. If anything fails before that point, the running instance is untouched.
+The tools are built and tested into a new directory /opt/compiler-explorer/releases/<timestamp>, and Compiler Explorer
+itself is rebuilt from this checkout. Only once that has fully succeeded are the latest-llvm, alive2 and veir symlinks
+in /opt/compiler-explorer switched over to the new release and the service restarted. If the site then doesn't work, the
+symlinks are switched back.
 """
 
 import getpass
+import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 from pathlib import Path
 
 LLVM_SRC = Path.home() / "llvm-project"
@@ -24,6 +27,14 @@ ALIVE2_BUILD = ALIVE2_SRC / "build"
 ALIVE2_REPO = "https://github.com/regehr/alive2.git"
 # arm-tv is a superset of master that adds backend-tv, the AArch64/RISC-V backend translation validator
 ALIVE2_BRANCH = "arm-tv"
+VEIR_SRC = Path.home() / "veir"
+VEIR_REPO = "https://github.com/opencompl/veir.git"
+
+CE_SRC = Path(__file__).resolve().parent
+CE_URL = "http://127.0.0.1:10240/ce"
+# Compilers the restarted site has to offer, at least one from each of the things updated here
+CE_COMPILERS = {"alive", "llubi", "veir-interpret-llvm", "veir-interpret-mlir"}
+CE_START_TIMEOUT = 120
 
 # The Alive2 binaries Compiler Explorer runs, built and installed into each release
 ALIVE2_TOOLS = ["alive-tv", "alive-exec", "backend-tv"]
@@ -57,6 +68,13 @@ define i32 @f(i32 %x, i32 %y) {
   ret i32 %r
 }
 """
+VEIR_TEST = """
+define i32 @main() {
+  %x = add i32 40, 2
+  ret i32 %x
+}
+"""
+VEIR_TEST_OUTPUT = "Program output: #[0x0000002a#32]"
 CLANG_TEST = "#include <stdint.h>\nint32_t f(int32_t x) { return x + 1; }\n"
 
 
@@ -94,6 +112,45 @@ def point_symlink(name, release):
     run(["sudo", "mv", "-T", tmp, link], f"switching {link}")
 
 
+def switch_to(releases):
+    """Point each symlink at its release, given as {name: release}, and restart Compiler Explorer."""
+    for name, release in releases.items():
+        point_symlink(name, release)
+    # It reads compiler versions, and starts with an empty result cache, only at startup
+    run(["sudo", "systemctl", "restart", "compiler-explorer"], "restarting compiler-explorer")
+
+
+def ce_request(path, body=None):
+    request = urllib.request.Request(CE_URL + path, data=json.dumps(body).encode() if body else None,
+                                     headers={"Accept": "application/json", "Content-Type": "application/json"})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        return json.load(response)
+
+
+def check_site(generic_mlir):
+    """Wait for the restarted site, then check it has the compilers it should and can run something with VeIR."""
+    deadline = time.time() + CE_START_TIMEOUT
+    while True:
+        try:
+            found = {compiler["id"] for compiler in ce_request("/api/compilers?fields=id")}
+            break
+        except (OSError, ValueError) as e:
+            if time.time() > deadline:
+                raise Failed(f"the site did not come up within {CE_START_TIMEOUT}s: {e}")
+            time.sleep(1)
+    if missing := CE_COMPILERS - found:
+        raise Failed(f"the site is missing these compilers: {', '.join(sorted(missing))}")
+    for lang, source in (("llvm", VEIR_TEST), ("mlir", generic_mlir)):
+        compiler = f"veir-interpret-{lang}"
+        try:
+            result = ce_request(f"/api/compiler/{compiler}/compile", {"source": source, "lang": lang, "options": {}})
+        except (OSError, ValueError) as e:
+            raise Failed(f"compiling with {compiler} on the site failed: {e}")
+        output = "\n".join(line["text"] for line in result.get("asm", []) + result.get("stderr", []))
+        if VEIR_TEST_OUTPUT not in output:
+            raise Failed(f"{compiler} gave unexpected output on the site:\n{output}")
+
+
 def preflight():
     if os.geteuid() == 0:
         raise Failed("run this as your normal user, not root (it uses sudo where needed)")
@@ -122,6 +179,11 @@ def main():
     if not ALIVE2_SRC.exists():
         run(["git", "clone", "-b", ALIVE2_BRANCH, ALIVE2_REPO, ALIVE2_SRC], "cloning Alive2")
     git_pull(ALIVE2_SRC, ALIVE2_BRANCH)
+
+    step("Pulling VeIR main")
+    if not VEIR_SRC.exists():
+        run(["git", "clone", VEIR_REPO, VEIR_SRC], "cloning VeIR")
+    git_pull(VEIR_SRC, "main")
 
     step("Building LLVM")
     run(["ninja", "-C", LLVM_BUILD, "-j", JOBS], "LLVM build")
@@ -153,6 +215,19 @@ def main():
     for tool in ALIVE2_TOOLS:
         shutil.copy2(ALIVE2_BUILD / tool, rel / "alive2" / "build" / tool)
 
+    step("Building VeIR")
+    # Lake has no -j; it takes its number of jobs from Lean's thread pool
+    run(["lake", "build", "veir-interpret"], "VeIR build", cwd=VEIR_SRC,
+        env={**os.environ, "LEAN_NUM_THREADS": str(JOBS)})
+    (rel / "veir" / "bin").mkdir(parents=True)
+    shutil.copy2(VEIR_SRC / ".lake/build/bin/veir-interpret", rel / "veir/bin/veir-interpret")
+    # veir-interpret has no --version, so Compiler Explorer reads this instead
+    commit = run(["git", "-C", VEIR_SRC, "describe", "--always", "--dirty", "--exclude=*"], "reading VeIR commit",
+                 capture_output=True, text=True).stdout.strip()
+    date = run(["git", "-C", VEIR_SRC, "log", "-1", "--format=%cs"], "reading VeIR commit date",
+               capture_output=True, text=True).stdout.strip()
+    (rel / "veir/bin/VERSION").write_text(f"VeIR {commit} ({date})\n")
+
     step("Smoke-testing the new release")
     run([rel / "latest-llvm/bin/clang", "-O2", "-S", "-emit-llvm", "-x", "c", "-", "-o", "/dev/null"],
         "clang smoke test", input=CLANG_TEST, text=True)
@@ -180,19 +255,42 @@ def main():
                       f"backend-tv {backend} smoke test", capture_output=True, text=True).stdout
             if "seems to be correct" not in out:
                 raise Failed(f"backend-tv {backend} smoke test gave unexpected output:\n{out}")
+    imported = run([rel / "latest-llvm/bin/mlir-translate", "--import-llvm"], "mlir-translate smoke test",
+                   input=VEIR_TEST, capture_output=True, text=True).stdout
+    generic = run([rel / "latest-llvm/bin/mlir-opt", "--mlir-print-op-generic", "--mlir-print-local-scope"],
+                  "mlir-opt smoke test", input=imported, capture_output=True, text=True).stdout
+    out = run([rel / "veir/bin/veir-interpret"], "veir-interpret smoke test", input=generic, capture_output=True,
+              text=True).stdout
+    if VEIR_TEST_OUTPUT not in out:
+        raise Failed(f"veir-interpret smoke test gave unexpected output:\n{out}")
     run(["sudo", "chown", "-R", "root:root", rel], "making the release root-owned")
 
-    # Point of no return: everything below touches production
-    step("Switching production to the new release")
-    old_link = OPT / "latest-llvm"
-    old_release = Path(os.readlink(old_link)).parent.name if old_link.is_symlink() else None
+    step("Building Compiler Explorer")
+    # In place, but the running server has already loaded its code
+    run(["npm", "run", "webpack"], "Compiler Explorer frontend build", cwd=CE_SRC)
+    run(["npm", "run", "ts-compile"], "Compiler Explorer server build", cwd=CE_SRC)
+
+    # Everything below touches production
+    step("Switching production to the new release and restarting Compiler Explorer")
     # alive2 first: the new Alive2 tools link against its own release's LLVM by absolute path, so the two
     # switches never leave a mismatched pair in service
-    point_symlink("alive2", release)
-    point_symlink("latest-llvm", release)
-
-    step("Restarting Compiler Explorer (it reads compiler versions, which key its result cache, only at startup)")
-    run(["sudo", "systemctl", "restart", "compiler-explorer"], "restarting compiler-explorer")
+    names = ["alive2", "latest-llvm", "veir"]
+    old = {name: Path(os.readlink(OPT / name)).parent.name for name in names if (OPT / name).is_symlink()}
+    old_release = old.get("latest-llvm")
+    try:
+        switch_to({name: release for name in names})
+        step("Checking the site")
+        check_site(generic)
+    except Failed as e:
+        if not old:
+            raise Failed(f"{e}\nThere is no previous release to go back to, so the site is still on {release}.")
+        step("Going back to the previous release")
+        try:
+            switch_to(old)
+        except Failed as e2:
+            raise Failed(f"{e}\nGoing back to the previous release failed too, so the site needs attention: {e2}")
+        raise Failed(f"{e}\nThe site is back on the previous tools ({old_release}), but with the new build of Compiler "
+                     f"Explorer.\nThe release that failed is in {rel}.")
 
     step("Removing old releases (keeping this one and the previous one)")
     for d in RELEASES.iterdir():
@@ -202,7 +300,7 @@ def main():
     mins = (time.time() - start) / 60
     print(f"\nDone in {mins:.0f} min. Now serving release {release}.")
     if old_release:
-        print(f"To roll back: point the latest-llvm and alive2 symlinks in {OPT} at releases/{old_release}/ "
+        print(f"To roll back: point the latest-llvm, alive2 and veir symlinks in {OPT} at releases/{old_release}/ "
               "and restart compiler-explorer.")
 
 
@@ -211,8 +309,8 @@ if __name__ == "__main__":
         main()
     except Failed as e:
         print(f"\n*** Update failed: {e}", file=sys.stderr)
-        print("*** The running Compiler Explorer instance was not changed, unless this happened "
-              "after 'Switching production' above.", file=sys.stderr)
+        print("*** If this happened before 'Switching production' above, the running site was not changed.",
+              file=sys.stderr)
         sys.exit(1)
     except KeyboardInterrupt:
         print("\n*** Interrupted.", file=sys.stderr)

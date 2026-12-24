@@ -22,7 +22,7 @@ define i32 @tgt(i32 %x) {
   ret i32 %r
 }
 
-; main() is for llubi and alive-exec
+; main() is for llubi, alive-exec and veir-interpret
 define i32 @main() {
   %x = freeze i32 poison
   %rs = udiv i32 %x, 8192
@@ -39,6 +39,7 @@ define i32 @main() {
 ; other available tools:
 ; - llubi -- undefined-behavior-aware interpreter
 ; - alive-exec -- Alive-based UB-aware interpreter
+; - veir-interpret -- VeIR interpreter (no function calls yet)
 ; - backend-tv -- experimental translation validation
 ;   for RV64 and AArch64 backends
 
