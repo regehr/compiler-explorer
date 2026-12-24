@@ -36,7 +36,7 @@ import {OptPipelineBackendOptions, OptPipelineResults} from '../../types/compila
 import {CompilerInfo} from '../../types/compiler.interfaces.js';
 import {disposeDiffEditor, extendConfig} from '../monaco-config.js';
 import {SentryCapture} from '../sentry.js';
-import {replaceOptions} from '../tom-select-utils.js';
+import {highlightBestMatchOnSearch, replaceOptions} from '../tom-select-utils.js';
 import * as utils from '../utils.js';
 import {CompilationOptions} from '../widgets/compilation-options.js';
 import {Toggles} from '../widgets/toggles.js';
@@ -120,6 +120,7 @@ export class OptPipeline extends MonacoPane<monaco.editor.IStandaloneDiffEditor,
             maxOptions: 1000,
             onChange: (e: string) => this.selectGroup(e),
         });
+        highlightBestMatchOnSearch(this.groupSelector);
         this.groupSelector.on('dropdown_close', () => {
             // scroll back to the selection on the next open
             const selection = unwrap(this.groupSelector).getOption(this.state.selectedGroup);
@@ -312,7 +313,9 @@ export class OptPipeline extends MonacoPane<monaco.editor.IStandaloneDiffEditor,
     override onCompileResult(compilerId: number, compiler: CompilerInfo, result: CompilationResult): void {
         if (this.compilerInfo.compilerId !== compilerId) return;
         const output = result[`${this.kind}Output`];
-        if (output) {
+        if (!compiler[this.kind]) {
+            this.showNotSupported();
+        } else if (output) {
             if (output.error) {
                 this.editor
                     .getModel()
@@ -322,7 +325,7 @@ export class OptPipeline extends MonacoPane<monaco.editor.IStandaloneDiffEditor,
                 this.editor.getModel()?.modified.setValue('');
             }
             this.updateResults(output.results);
-        } else if (compiler[this.kind]) {
+        } else {
             this.updateResults({});
             this.editor.getModel()?.original.setValue('<Error>');
             this.editor.getModel()?.modified.setValue('');
@@ -346,8 +349,18 @@ export class OptPipeline extends MonacoPane<monaco.editor.IStandaloneDiffEditor,
         this.updateButtons();
         this.updateEditor();
         if (compiler && !compiler[this.kind]) {
-            //this.editor.setValue('<Opt pipeline output is not supported for this compiler>');
+            this.showNotSupported();
         }
+    }
+
+    private showNotSupported(): void {
+        this.updateResults({});
+        this.editor
+            .getModel()
+            ?.original.setValue(
+                `<${PANE_NAME_PREFIXES[this.kind]}Opt pipeline output is not supported for this compiler>`,
+            );
+        this.editor.getModel()?.modified.setValue('');
     }
 
     updateGroupName() {

@@ -161,6 +161,7 @@ export abstract class Pane<S> {
         editorId: number,
         treeId: number,
         sourceName?: string,
+        paneName?: string,
     ): void;
 
     /**
@@ -353,6 +354,19 @@ export abstract class MonacoPane<E extends monaco.editor.IEditor, S> extends Pan
             this.selection = event.selection;
             this.updateState();
         }
+    }
+
+    /**
+     * Call after showing results. The first time, restores the selection saved in the pane's state; from then on,
+     * onDidChangeCursorSelection saves the user's selection instead.
+     */
+    protected restoreSelectionOnFirstResults() {
+        if (this.isAwaitingInitialResults) return;
+        if (this.selection) {
+            this.editor.setSelection(this.selection);
+            this.editor.revealLinesInCenter(this.selection.startLineNumber, this.selection.endLineNumber);
+        }
+        this.isAwaitingInitialResults = true;
     }
 
     /** Initialize standard lifecycle hooks */

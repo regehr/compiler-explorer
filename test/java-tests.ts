@@ -56,6 +56,11 @@ describe('Basic compiler setup', () => {
         new JavaCompiler(info, env);
     });
 
+    it('should give programs a big enough thread stack for JDK 8', () => {
+        // JDK 8 refuses to start with less than 228K
+        expect(new JavaCompiler(info, env).getExecutionThreadStackSize()).toBe('256K');
+    });
+
     it('should ignore second param for getOutputFilename', () => {
         // Because javac produces a class files based on user provided class names,
         // it's not possible to determine the main class file before compilation/parsing
@@ -181,6 +186,10 @@ describe('javap parsing', () => {
     it('Properly parses lookupswitch blocks', () => {
         return testJava('test/java/lookupswitch-bug-2995', 'Main');
     });
+
+    it('Shows method descriptors as comments', () => {
+        return testJava('test/java/descriptors', 'Main', 'MainRunnable', 'MyEnum');
+    });
 });
 
 describe('javap invocation', () => {
@@ -242,6 +251,28 @@ describe('javap invocation', () => {
         expect(result.asm).toEqual([{text: firstClass}, {text: '<No output: javap returned 1>'}]);
     });
 
+    it('adds the annotations of a class after it', async () => {
+        const compiler = new JavaCompiler(javapInfo, env);
+        const dirPath = makeClassDir('ZFirstClass.class', 'Hello.class');
+        fs.writeFileSync(path.join(dirPath, 'Hello.class'), '\xca\xfe RuntimeVisibleAnnotations', 'latin1');
+        const folder = 'test/java/class-annotations';
+        const hello = fs.readFileSync(`${folder}/Hello.asm`).toString();
+        const exec = vi
+            .spyOn(compiler, 'exec')
+            .mockResolvedValueOnce(javapResult(firstClass + hello))
+            .mockResolvedValueOnce(javapResult(fs.readFileSync(`${folder}/Hello.verbose.asm`).toString()));
+
+        const result = await compiler.objdump(path.join(dirPath, 'example.class'), {}, 1024);
+
+        expect(exec.mock.calls[1][1]).toEqual(['-v', '-p', 'Hello.class']);
+        const annotations = fs.readFileSync(`${folder}/annotations.asm`).toString();
+        expect(result.asm).toEqual([{text: firstClass}, {text: hello + annotations}]);
+
+        const parsed = await compiler.processAsm(result);
+        const text = parsed.asm.map(line => line.text).join('\n');
+        expect(text.endsWith(`}\n${annotations.trimEnd()}`)).toBe(true);
+    });
+
     it('does not run javap without class files', async () => {
         const compiler = new JavaCompiler(javapInfo, env);
         const dirPath = makeClassDir();
@@ -280,16 +311,55 @@ describe('javap invocation', () => {
         await expect(compiler.getMainClassName(dirPath)).resolves.toEqual('Main');
     });
 
-    it('keeps the execution arguments order', async () => {
+    describe('main methods without the traditional signature', () => {
+        async function mainClassOf(...javapClasses: string[]) {
+            const compiler = new JavaCompiler(javapInfo, env);
+            const stdout = javapClasses.map(javapClass => `Compiled from "example.java"\n${javapClass}\n`).join('');
+            vi.spyOn(compiler, 'exec').mockResolvedValue(javapResult(stdout));
+            return compiler.getMainClassName(makeClassDir('example.class'));
+        }
+
+        const compactSource = 'final class example {\n  example();\n  void main();\n}';
+
+        it.each([
+            ['a compact source file', compactSource, 'example'],
+            ['an instance main', 'class NotMain {\n  NotMain();\n  void main();\n}', 'NotMain'],
+            [
+                'an instance main with arguments',
+                'public class a.b.NotMain {\n  public a.b.NotMain();\n' +
+                    '  protected void main(java.lang.String[]) throws java.lang.Exception;\n}',
+                'a.b.NotMain',
+            ],
+            ['a static main without arguments', 'class NotMain {\n  static void main();\n}', 'NotMain'],
+            [
+                'a varargs main',
+                'class NotMain {\n  NotMain();\n  public static void main(java.lang.String...);\n}',
+                'NotMain',
+            ],
+        ])('finds %s', async (_description, javapClass, expected) => {
+            await expect(mainClassOf(javapClass)).resolves.toEqual(expected);
+        });
+
+        it.each([
+            ['is abstract', 'abstract class Other {\n  Other();\n  void main();\n}'],
+            ['is an interface', 'interface Other {\n  public default void main();\n}'],
+            ['needs constructor arguments', 'class Other {\n  Other(int);\n  void main();\n}'],
+            ['has a private constructor', 'class Other {\n  void main();\n}'],
+            ['has a main that returns a value', 'class Other {\n  Other();\n  int main();\n}'],
+        ])('skips a class that %s', async (_description, javapClass) => {
+            await expect(mainClassOf(javapClass, compactSource)).resolves.toEqual('example');
+        });
+
+        it('prefers a class with a traditional main', async () => {
+            const traditional = 'class Program {\n  Program();\n  public static void main(java.lang.String[]);\n}';
+            await expect(mainClassOf(compactSource, traditional)).resolves.toEqual('Program');
+        });
+    });
+
+    it('passes programs only their own arguments', async () => {
         const compiler = new JavaCompiler(javapInfo, env);
         vi.spyOn(compiler, 'getMainClassName').mockResolvedValue('Program');
 
-        await expect(compiler.getExecutionArguments('/some/dir', ['a', 'b'])).resolves.toEqual([
-            'Program',
-            '-cp',
-            '/some/dir',
-            'a',
-            'b',
-        ]);
+        await expect(compiler.getExecutionArguments('/some/dir', ['a', 'b'])).resolves.toEqual(['Program', 'a', 'b']);
     });
 });

@@ -65,6 +65,7 @@ export type LanguageKey =
     | 'gleam'
     | 'glsl'
     | 'go'
+    | 'h0'
     | 'haskell'
     | 'hlsl'
     | 'helion'
@@ -102,6 +103,7 @@ export type LanguageKey =
     | 'openclc'
     | 'pascal'
     | 'perl'
+    | 'phorm'
     | 'pony'
     | 'python'
     | 'ptx'
@@ -129,9 +131,11 @@ export type LanguageKey =
     | 'vala'
     | 'vb'
     | 'vyper'
+    | 'wang'
     | 'wasm'
     | 'yul'
-    | 'zig';
+    | 'zig'
+    | 'wlang';
 
 export interface Language {
     /** Id of language. Added programmatically based on CELanguages key */
