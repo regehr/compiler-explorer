@@ -57,6 +57,24 @@ vi.mock('../../widgets/compiler-picker.js', () => ({
     },
 }));
 
+describe('Compiler effective filters', () => {
+    it.each([
+        [true, true],
+        [false, undefined],
+    ])('with supportsExecute %s sends execute as %s, even when it supports binary', (supportsExecute, execute) => {
+        const compiler = Object.create(Compiler.prototype) as Compiler;
+        Object.assign(compiler, {
+            compiler: {supportsBinary: true, supportsExecute, disabledFilters: []},
+            filters: {get: () => ({execute: true, binary: true})},
+        });
+
+        const filters = compiler.getEffectiveFilters();
+
+        expect(filters.execute).toBe(execute);
+        expect(filters.binary).toBe(true);
+    });
+});
+
 describe('Compiler output editor', () => {
     afterEach(() => {
         vi.restoreAllMocks();

@@ -134,6 +134,26 @@ describe('Executor language change', () => {
     });
 });
 
+describe('Executor compilers', () => {
+    it('offers only compilers that support execution, even if others support binary', async () => {
+        const executor = Object.create(Executor.prototype) as Executor;
+        const compilers = {
+            runs: {id: 'runs', supportsExecute: true, supportsBinary: true},
+            interprets: {id: 'interprets', supportsExecute: true, supportsBinary: false},
+            onlyBuilds: {id: 'onlyBuilds', supportsExecute: false, supportsBinary: true},
+        };
+        Object.assign(executor, {
+            compiler: null,
+            currentLangId: 'c++',
+            hub: {compilerService: {getCompilersForLang: async () => compilers}},
+        });
+
+        const offered = await executor.getCurrentLangCompilers();
+
+        expect(offered.map(compiler => compiler.id)).toEqual(['runs', 'interprets']);
+    });
+});
+
 describe('Executor libraries', () => {
     afterEach(() => {
         vi.restoreAllMocks();

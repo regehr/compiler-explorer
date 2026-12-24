@@ -898,6 +898,30 @@ describe('Compilation cache key', () => {
                 await expect(run).rejects.toBe('Execution is not supported for compiler g161');
             }
         });
+
+        it("is ignored rather than refused for a chain's upstream, which never runs anything", async () => {
+            for (const body of [compilerPaneBody({filters: {execute: true}}), executorPaneBody()]) {
+                const {env, compiler} = makeCompiler({supportsExecute: false});
+                vi.spyOn(env, 'cacheGet').mockImplementation(async key => alwaysHit(key));
+                const execute = vi.spyOn(compiler, 'handleExecution');
+                const parsed = CompileHandler.parseRequestReusable(true, {}, body, compiler);
+                const result = await compiler.compile(
+                    parsed.source,
+                    parsed.options,
+                    parsed.backendOptions,
+                    parsed.filters,
+                    parsed.bypassCache,
+                    parsed.tools,
+                    parsed.executeParameters,
+                    parsed.libraries,
+                    [],
+                    undefined,
+                    {},
+                );
+                expect(result.code).toBe(0);
+                expect(execute).not.toHaveBeenCalled();
+            }
+        });
     });
 
     // ------------------------------------------------------------------------------------------------
@@ -969,6 +993,31 @@ describe('Compilation cache key', () => {
             );
             return {cacheGet, key: JSON.parse(hashed[0]), hash: env.getExecutableHash(JSON.parse(hashed[0]))};
         }
+
+        it('is refused before building when asked to execute on a compiler without supportsExecute', async () => {
+            const {env, compiler} = makeCompiler({supportsExecute: false});
+            const enqueue = vi.spyOn(env, 'enqueue');
+            const body = cmakeBody(true);
+            const parsed = CompileHandler.parseRequestReusable(true, {}, body, compiler, cmakeBuildSystem);
+            const result = await compiler.buildProject(cmakeBuildSystem, body.files, parsed, BypassCache.None);
+            expect(result).toMatchObject({
+                code: -1,
+                didExecute: false,
+                stderr: [{text: 'Execution is not supported for compiler g161'}],
+            });
+            expect(enqueue).not.toHaveBeenCalled();
+        });
+
+        it('still builds without executing on a compiler without supportsExecute', async () => {
+            const {compiler} = makeCompiler({supportsExecute: false});
+            const reached = new Error('got past the check');
+            vi.spyOn(compiler, 'fetchExecutablePackage').mockRejectedValue(reached);
+            const body = cmakeBody(false);
+            const parsed = CompileHandler.parseRequestReusable(true, {}, body, compiler, cmakeBuildSystem);
+            await expect(compiler.buildProject(cmakeBuildSystem, body.files, parsed, BypassCache.None)).rejects.toBe(
+                reached,
+            );
+        });
 
         it('never reads the compilation cache, only the executable package cache', async () => {
             const {cacheGet} = await recordProjectBuild(cmakeBody(false));

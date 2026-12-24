@@ -3599,7 +3599,8 @@ export class BaseCompiler {
         bypassCache: BypassCache,
         onWaiting?: OnWaiting,
     ): Promise<CompilationResult> {
-        const unsupportedReason = await buildSystem.getUnsupportedReason(this);
+        let unsupportedReason = await buildSystem.getUnsupportedReason(this);
+        if (!unsupportedReason && parsedRequest.filters.execute) unsupportedReason = this.refuseExecution();
         if (unsupportedReason) {
             const errorResult: CompilationResult = {
                 code: -1,
@@ -4085,12 +4086,9 @@ export class BaseCompiler {
         const optionsError = this.checkOptions(options);
         if (optionsError) throw optionsError;
 
-        // supportsExecute is otherwise only advertised to clients, not enforced: refuse to run code on a
-        // compiler that doesn't support it, whichever route (API, MCP) asked. Logged so attempts can be counted.
-        if ((filters?.execute || backendOptions?.executorRequest) && !this.compiler.supportsExecute) {
-            logger.warn(`Refused execution request for compiler ${this.compiler.id}: execution is not supported`);
-            throw `Execution is not supported for compiler ${this.compiler.id}`;
-        }
+        const wantsExecution = !asUpstream && (filters?.execute || backendOptions?.executorRequest);
+        const executionError = wantsExecution ? this.refuseExecution() : undefined;
+        if (executionError) throw executionError;
 
         // Request parsing has already rejected a bad filename; reaching here with one is a bug.
         assert(utils.checkCustomOutputFilename(backendOptions.customOutputFilename) === null, 'Invalid filename');
@@ -5129,6 +5127,16 @@ but nothing was dumped. Possible causes are:
     /** Throws if `filename` is not inside `dirPath`. */
     assertInsideDir(dirPath: string, filename: string) {
         if (!utils.isPathInside(dirPath, filename)) throw new Error('Invalid filename');
+    }
+
+    /**
+     * Why a request to run code has to be refused, if it does. supportsExecute is otherwise only advertised to clients,
+     * so this is what enforces it, whichever route (API, MCP) asked. Logged so attempts can be counted.
+     */
+    private refuseExecution(): string | undefined {
+        if (this.compiler.supportsExecute) return undefined;
+        logger.warn(`Refused execution request for compiler ${this.compiler.id}: execution is not supported`);
+        return `Execution is not supported for compiler ${this.compiler.id}`;
     }
 
     checkOptions(options: string[]) {
